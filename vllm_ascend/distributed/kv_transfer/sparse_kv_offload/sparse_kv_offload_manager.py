@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.ascend_config import SparseKVOffloadConfig, get_ascend_config
+from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.request_identity import RequestIdentityRegistry
 from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
@@ -129,9 +130,7 @@ def allocate_kv_offload_topk_buffer_pair(
         # FP8 NOPE[512] + BF16 RoPE[64] + four FP32 dequantization scales.
         # Keep the V slot empty so the surrounding scheduler/offload tuple can
         # retain its existing shape without reinterpreting packed data as RoPE.
-        packed_dim = k_dim + 2 * v_dim + 4 * (k_dim // 128)
-        if packed_dim != 656:
-            raise ValueError(f"A5 sparse offload requires 656-byte packed KV, got {packed_dim}")
+        packed_dim = get_sfa_qsfa_packed_head_dim(k_dim, v_dim)
         size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * packed_dim
         packed = torch.empty(size_bytes, dtype=torch.int8, device="npu").view(
             max_num_topk_rows, topk_buffer_size, num_kv_heads, packed_dim
@@ -405,8 +404,10 @@ def reshape_kv_cache_tensors_for_sparse_kv_offload(
         if raw_v_tensor is not None or raw_v_tensor_cpu is not None:
             raise ValueError("A5 packed-C8 offload must not allocate a separate V plane")
         packed_dim = current_kv_cache_spec.head_size
-        if packed_dim != 656:
-            raise ValueError(f"A5 sparse offload requires head_size=656, got {packed_dim}")
+        hf_config = vllm_config.model_config.hf_text_config
+        expected_packed_dim = get_sfa_qsfa_packed_head_dim(hf_config.kv_lora_rank, hf_config.qk_rope_head_dim)
+        if packed_dim != expected_packed_dim:
+            raise ValueError(f"A5 packed-C8 head_size must be {expected_packed_dim}, got {packed_dim}")
         packed_shape = (num_blocks, current_kv_cache_spec.block_size, current_kv_cache_spec.num_kv_heads, packed_dim)
         # Packed writes and copies use INT8. Native QSFA receives an FP8
         # zero-copy view at the attention call site instead.
@@ -820,6 +821,10 @@ class SparseKVOffloadManager:
         self.topk_buffers_v: list[torch.Tensor | None] = []
         self.k_caches_cpu: list[torch.Tensor] = []
         self.v_caches_cpu: list[torch.Tensor | None] = []
+        packed_dim = 0
+        if self.packed_c8:
+            hf_config = self.vllm_config.model_config.hf_text_config
+            packed_dim = get_sfa_qsfa_packed_head_dim(hf_config.kv_lora_rank, hf_config.qk_rope_head_dim)
         for layer_name in self.offload_layer_names:
             cache_or_caches = self._as_cache_tuple(kv_caches[layer_name])
             if len(cache_or_caches) != OFFLOAD_KV_CACHE_TUPLE_LEN:
@@ -829,16 +834,16 @@ class SparseKVOffloadManager:
                 )
             packed = cache_or_caches[OFFLOAD_TOPK_BUFFER_K_INDEX]
             if self.packed_c8:
-                if packed.dtype != torch.int8 or packed.shape[-1] != 656:
-                    raise ValueError("A5 packed-C8 hot cache must be int8 with a 656-byte row")
+                if packed.dtype != torch.int8 or packed.shape[-1] != packed_dim:
+                    raise ValueError(f"A5 packed-C8 hot cache must be int8 with a {packed_dim}-byte row")
                 if cache_or_caches[OFFLOAD_TOPK_BUFFER_V_INDEX] is not None:
                     raise ValueError("A5 packed-C8 hot cache must leave the V slot empty")
             self.topk_buffers_k.append(packed)
             self.topk_buffers_v.append(cache_or_caches[OFFLOAD_TOPK_BUFFER_V_INDEX])
             if self.tp_rank == 0:
                 host = cache_or_caches[OFFLOAD_K_CACHE_CPU_INDEX]
-                if self.packed_c8 and (host.dtype != torch.int8 or host.shape[-1] != 656):
-                    raise ValueError("A5 packed-C8 host cache must be int8 with a 656-byte row")
+                if self.packed_c8 and (host.dtype != torch.int8 or host.shape[-1] != packed_dim):
+                    raise ValueError(f"A5 packed-C8 host cache must be int8 with a {packed_dim}-byte row")
                 self.k_caches_cpu.append(host)
                 self.v_caches_cpu.append(cache_or_caches[OFFLOAD_V_CACHE_CPU_INDEX])
 
@@ -847,16 +852,15 @@ class SparseKVOffloadManager:
         dtype = self.topk_buffers_k[0].dtype
         assert kv_head_num == 1, "Sparse KV offload only support sfa(mla)"
         if self.packed_c8:
-            if dtype != torch.int8 or head_dim_k != 656:
-                raise ValueError("A5 sparse offload requires an int8 packed 656-byte main cache")
-            self.token_size_bytes_k = 656
+            if dtype != torch.int8 or head_dim_k != packed_dim:
+                raise ValueError(f"A5 sparse offload requires an int8 packed {packed_dim}-byte main cache")
             self.token_size_bytes_v = 0
         else:
             head_dim_v = self.topk_buffers_v[0].size(-1)
             if dtype != torch.bfloat16:
                 raise ValueError("Sparse KV offload requires a BF16 main SFA cache")
-            self.token_size_bytes_k = kv_head_num * head_dim_k * dtype.itemsize
             self.token_size_bytes_v = kv_head_num * head_dim_v * dtype.itemsize
+        self.token_size_bytes_k = kv_head_num * head_dim_k * dtype.itemsize
         if self.topk_buffer_size % self.block_size != 0:
             raise ValueError(
                 f"Sparse KV offload topk_buffer_size must be divisible by "

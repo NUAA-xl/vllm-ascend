@@ -52,6 +52,7 @@ from vllm_ascend.attention.sfa_v1 import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    get_sfa_qsfa_packed_head_dim,
     split_decodes_and_prefills,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
@@ -70,6 +71,10 @@ LIM_CACHE_BLOCK_SIZE = 128
 # Copy-SFA's two-block circular tail requires stronger alignment than LIM.
 COPY_SFA_TAIL_BLOCKS = 2
 COPY_SFA_TAIL_TOKENS = COPY_SFA_TAIL_BLOCKS * LIM_CACHE_BLOCK_SIZE
+# Fixed layout of the current fused Quant Copy-SFA kernel. The generic C8
+# allocator and PD transport derive their width from the model; only the fused
+# operator is restricted by this kernel contract.
+COPY_SFA_C8_PACKED_KV_BYTES = 656
 
 
 def _validate_fused_copy_sfa_config(vllm_config: VllmConfig, cfg: SparseKVOffloadConfig) -> None:
@@ -89,6 +94,16 @@ def _validate_fused_copy_sfa_config(vllm_config: VllmConfig, cfg: SparseKVOffloa
             f"in [Q_max*{LIM_TOPK}, {LIM_MAX_HOT_TOKENS}]: "
             "the dense short-sequence layout only lines up with the circular "
             f"tail slots when topk_buffer_size is a multiple of {COPY_SFA_TAIL_TOKENS}"
+        )
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if cache_config is None or cache_config.cache_dtype not in ("fp8", "int8"):
+        return
+    hf_config = vllm_config.model_config.hf_text_config
+    packed_kv_bytes = get_sfa_qsfa_packed_head_dim(hf_config.kv_lora_rank, hf_config.qk_rope_head_dim)
+    if packed_kv_bytes != COPY_SFA_C8_PACKED_KV_BYTES:
+        raise ValueError(
+            f"fused_copy_sfa packed C8 currently requires {COPY_SFA_C8_PACKED_KV_BYTES}-byte KV rows, "
+            f"got {packed_kv_bytes} from the model layout"
         )
 
 
@@ -281,7 +296,8 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
         )
         hf_config = vllm_config.model_config.hf_text_config
         if get_ascend_config().enable_sparse_sfa_c8:
-            self.copy_sfa_token_bytes = torch.tensor([656], dtype=torch.int64, device=device).view(1, 1, 1)
+            packed_kv_bytes = get_sfa_qsfa_packed_head_dim(hf_config.kv_lora_rank, hf_config.qk_rope_head_dim)
+            self.copy_sfa_token_bytes = torch.tensor([packed_kv_bytes], dtype=torch.int64, device=device).view(1, 1, 1)
         else:
             self.copy_sfa_token_bytes = torch.tensor(
                 [hf_config.kv_lora_rank * 2, hf_config.qk_rope_head_dim * 2], dtype=torch.int64, device=device
@@ -818,8 +834,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         q, qr = prepare_copy_sfa_queries(query[:tokens], query_rope[:tokens])
 
         if self.enable_sparse_sfa_c8:
+            packed_kv_bytes = self.sfa_qsfa_packed_kv_head_dim
             packed_query = torch.cat([q, qr], dim=-1).contiguous()
-            hbm_packed = manager.topk_buffers_k[layer_id].view(-1, 128, 1, 656).view(torch.int8)
+            hbm_packed = manager.topk_buffers_k[layer_id].view(-1, 128, 1, packed_kv_bytes).view(torch.int8)
             host_packed = manager.k_caches_cpu[layer_id].view(torch.int8)
             out = torch.empty(
                 (*packed_query.shape[:-1], self.kv_lora_rank),
@@ -917,7 +934,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         return k_nope, k_pe
 
     def _pack_c8_kv(self, k_pe: torch.Tensor, k_nope: torch.Tensor, knope_scale: torch.Tensor) -> torch.Tensor:
-        """Pack FP8 NOPE, BF16 RoPE and FP32 scale bytes into 656-byte rows."""
+        """Pack FP8 NOPE, BF16 RoPE and FP32 scale bytes into one C8 row."""
         if k_nope.numel() % self.kv_lora_rank != 0:
             raise RuntimeError(
                 "Unexpected C8 component layout: "
@@ -934,8 +951,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             ],
             dim=-1,
         ).contiguous()
-        if packed.shape[-1] != 656:
-            raise RuntimeError(f"A5 Copy-SFA requires 656-byte packed KV, got {packed.shape[-1]}")
+        packed_kv_bytes = self.sfa_qsfa_packed_kv_head_dim
+        if packed.shape[-1] != packed_kv_bytes:
+            raise RuntimeError(f"A5 Copy-SFA requires {packed_kv_bytes}-byte packed KV, got {packed.shape[-1]}")
         return packed.view(torch.int8)
 
     def _store_packed_kv_cache(self, k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata) -> None:
@@ -988,7 +1006,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                     device_slots = attn_metadata.copy_sfa_device_slots
                     assert device_slots is not None
                     hot = manager.topk_buffers_k[layer_id]
-                    hot.view(-1, 656).index_copy_(0, device_slots[: packed.shape[0]], packed)
+                    hot.view(-1, packed.shape[-1]).index_copy_(0, device_slots[: packed.shape[0]], packed)
                 manager.offload_new_kv(
                     layer_name=layer_name,
                     slot_mapping=slots,
@@ -1082,7 +1100,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             start = kv_len - q_len  # this batch's new tokens [start, kv_len)
             is_short = kv_len <= hot
             if not is_short:
-                start = max(start, ((kv_len - 1) // LIM_CACHE_BLOCK_SIZE - 1) * LIM_CACHE_BLOCK_SIZE)  # long: two tail blocks
+                start = max(
+                    start, ((kv_len - 1) // LIM_CACHE_BLOCK_SIZE - 1) * LIM_CACHE_BLOCK_SIZE
+                )  # long: two tail blocks
             if start >= kv_len:
                 continue
             positions = torch.arange(start, kv_len, dtype=torch.int64, device=device)

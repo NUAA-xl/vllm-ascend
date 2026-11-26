@@ -15,6 +15,7 @@ from vllm_ascend.attention.sfa_kv_offload import (  # noqa: E402
     AscendSFAOffloadMetadata,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder  # noqa: E402
+from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (  # noqa: E402
     FSA_EXTERNAL_PLAN_READY_MARKER,
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
@@ -22,6 +23,8 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     SparseKVOffloadManager,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
+
+PACKED_C8_BYTES = get_sfa_qsfa_packed_head_dim(512, 64)
 
 
 @pytest.mark.parametrize("defer_wait", [False, True])
@@ -518,6 +521,7 @@ def test_pack_c8_kv_preserves_component_byte_order():
     impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
     impl.kv_lora_rank = 512
     impl.qk_rope_head_dim = 64
+    impl.sfa_qsfa_packed_kv_head_dim = PACKED_C8_BYTES
     nope = torch.arange(512, dtype=torch.int8).view(torch.float8_e4m3fn)
     rope_bf16 = torch.arange(64, dtype=torch.bfloat16)
     rope = rope_bf16.view(torch.float8_e4m3fn)
@@ -526,7 +530,7 @@ def test_pack_c8_kv_preserves_component_byte_order():
     packed = impl._pack_c8_kv(rope, nope, scale)
 
     assert packed.dtype == torch.int8
-    assert tuple(packed.shape) == (1, 656)
+    assert tuple(packed.shape) == (1, PACKED_C8_BYTES)
     torch.testing.assert_close(packed[0, :512], nope.view(torch.int8))
     torch.testing.assert_close(packed[0, 512:640], rope_bf16.view(torch.int8))
     torch.testing.assert_close(packed[0, 640:], scale.view(torch.int8))
@@ -541,7 +545,7 @@ def test_c8_prefill_store_runs_at_post_projection_hook():
     impl._in_graph_runtime = MagicMock(return_value=False)
     impl._copy_prefill_kv_to_copy_sfa_row = MagicMock()
     result = (object(), object(), object())
-    cache = (torch.zeros(1, 128, 1, 656, dtype=torch.int8), None)
+    cache = (torch.zeros(1, 128, 1, PACKED_C8_BYTES, dtype=torch.int8), None)
     slots = torch.tensor([0])
     metadata = SimpleNamespace()
     with (
@@ -582,8 +586,12 @@ def test_long_prefill_hot_fill_copies_both_circular_tail_blocks(kv_len, tail_row
     impl.enable_sparse_sfa_c8 = True
     impl.copy_sfa_hot_tokens = 2048
     block_count = (kv_len + 127) // 128
-    paged = (torch.arange(block_count * 128 * 656, dtype=torch.int32) % 256).to(torch.int8).view(block_count, 128, 1, 656)
-    hot = torch.zeros(1, 2048 + 256, 1, 656, dtype=torch.int8)
+    paged = (
+        (torch.arange(block_count * 128 * PACKED_C8_BYTES, dtype=torch.int32) % 256)
+        .to(torch.int8)
+        .view(block_count, 128, 1, PACKED_C8_BYTES)
+    )
+    hot = torch.zeros(1, 2048 + 256, 1, PACKED_C8_BYTES, dtype=torch.int8)
     manager = SimpleNamespace(
         topk_buffers_k=[hot],
         _get_offload_layer_id=MagicMock(return_value=0),
@@ -604,15 +612,16 @@ def test_long_prefill_hot_fill_copies_both_circular_tail_blocks(kv_len, tail_row
 
     start = ((kv_len - 1) // 128 - 1) * 128
     positions = torch.arange(start, kv_len)
-    expected_hot = torch.zeros(256, 656, dtype=torch.int8)
-    expected_hot[positions % 256] = paged.view(-1, 656)[positions]
-    torch.testing.assert_close(hot.view(-1, 656)[2048 : 2048 + 256], expected_hot)
+    expected_hot = torch.zeros(256, PACKED_C8_BYTES, dtype=torch.int8)
+    expected_hot[positions % 256] = paged.view(-1, PACKED_C8_BYTES)[positions]
+    torch.testing.assert_close(hot.view(-1, PACKED_C8_BYTES)[2048 : 2048 + 256], expected_hot)
 
 
 def test_copy_sfa_c8_uses_packed_memfabric_abi():
     tokens, count, heads = 1, 1, 8
     impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
     impl.enable_sparse_sfa_c8 = True
+    impl.sfa_qsfa_packed_kv_head_dim = PACKED_C8_BYTES
     impl.skip_topk = False
     impl.lim_indexer_owner = impl
     impl.kv_lora_rank = 512
@@ -625,8 +634,8 @@ def test_copy_sfa_c8_uses_packed_memfabric_abi():
     impl.lim_miss_dst = torch.zeros_like(impl.lim_miss_src)
     impl.lim_misses = torch.zeros(count, dtype=torch.int32)
     manager = SimpleNamespace(
-        topk_buffers_k=[torch.zeros(1, 256, 1, 656, dtype=torch.int8)],
-        k_caches_cpu=[torch.zeros(1, 128, 1, 656, dtype=torch.int8)],
+        topk_buffers_k=[torch.zeros(1, 256, 1, PACKED_C8_BYTES, dtype=torch.int8)],
+        k_caches_cpu=[torch.zeros(1, 128, 1, PACKED_C8_BYTES, dtype=torch.int8)],
         _get_offload_layer_id=MagicMock(return_value=0),
     )
     metadata = SimpleNamespace(
@@ -655,9 +664,9 @@ def test_copy_sfa_c8_uses_packed_memfabric_abi():
     assert tuple(output.shape) == (tokens, heads, 512)
     args = op.call_args.args
     assert tuple(args[0].shape) == (tokens, heads, 576)
-    assert tuple(args[1].shape) == (1 * 256 // 128, 128, 1, 656)
+    assert tuple(args[1].shape) == (1 * 256 // 128, 128, 1, PACKED_C8_BYTES)
     assert args[2].device.type == "cpu"
-    assert tuple(args[2].shape) == (1, 128, 1, 656)
+    assert tuple(args[2].shape) == (1, 128, 1, PACKED_C8_BYTES)
     assert args[5].data_ptr() == impl.lim_topk_dst.data_ptr()
     assert args[6].data_ptr() == impl.lim_topk_src.data_ptr()
     assert tuple(args[11].shape) == (count, 1, 32768)
@@ -671,8 +680,8 @@ def test_c8_bind_is_idempotent_and_rejects_changed_bases():
     impl.copy_sfa_host_bases = None
     impl.copy_sfa_device_bases = None
     manager = SimpleNamespace(
-        k_caches_cpu=[torch.zeros(1, 128, 1, 656, dtype=torch.int8)],
-        topk_buffers_k=[torch.zeros(1, 256, 1, 656, dtype=torch.int8)],
+        k_caches_cpu=[torch.zeros(1, 128, 1, PACKED_C8_BYTES, dtype=torch.int8)],
+        topk_buffers_k=[torch.zeros(1, 256, 1, PACKED_C8_BYTES, dtype=torch.int8)],
         _get_offload_layer_id=MagicMock(return_value=0),
     )
     impl.bind_copy_sfa_kv_cache(manager, "layer")
@@ -681,7 +690,7 @@ def test_c8_bind_is_idempotent_and_rejects_changed_bases():
     impl.bind_copy_sfa_kv_cache(manager, "layer")
     assert impl.copy_sfa_host_bases is host_bases
     assert impl.copy_sfa_device_bases is device_bases
-    manager.k_caches_cpu[0] = torch.zeros(1, 128, 1, 656, dtype=torch.int8)
+    manager.k_caches_cpu[0] = torch.zeros(1, 128, 1, PACKED_C8_BYTES, dtype=torch.int8)
     with pytest.raises(RuntimeError, match="base changed"):
         impl.bind_copy_sfa_kv_cache(manager, "layer")
 
@@ -739,6 +748,7 @@ def test_c8_mtp_reuses_step0_lengths_and_miss_counts():
     tokens, count, heads = 1, 1, 8
     impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
     impl.enable_sparse_sfa_c8 = True
+    impl.sfa_qsfa_packed_kv_head_dim = PACKED_C8_BYTES
     impl.skip_topk = True
     impl.has_indexer = True
     impl.lim_indexer_owner = impl
@@ -755,8 +765,8 @@ def test_c8_mtp_reuses_step0_lengths_and_miss_counts():
     impl.lim_reuse_topk_misses = torch.tensor([7], dtype=torch.int32)
     impl.lim_reuse_misses = torch.tensor([8], dtype=torch.int32)
     manager = SimpleNamespace(
-        topk_buffers_k=[torch.zeros(1, 256, 1, 656, dtype=torch.int8)],
-        k_caches_cpu=[torch.zeros(1, 128, 1, 656, dtype=torch.int8)],
+        topk_buffers_k=[torch.zeros(1, 256, 1, PACKED_C8_BYTES, dtype=torch.int8)],
+        k_caches_cpu=[torch.zeros(1, 128, 1, PACKED_C8_BYTES, dtype=torch.int8)],
         _get_offload_layer_id=MagicMock(return_value=0),
     )
     metadata = SimpleNamespace(
@@ -804,17 +814,18 @@ def test_c8_mtp_compacts_rejected_draft_rows():
 def test_c8_mtp_exec_kv_writes_each_current_packed_row():
     impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
     impl.enable_sparse_sfa_c8 = True
+    impl.sfa_qsfa_packed_kv_head_dim = PACKED_C8_BYTES
     impl.kv_lora_rank = 512
     impl.qk_rope_head_dim = 64
     impl._is_decode_only = MagicMock(return_value=True)
     impl._offload_layer_name = MagicMock(return_value="layer")
-    impl._cpu_cache_pair = MagicMock(return_value=(torch.zeros(1, 128, 1, 656, dtype=torch.int8), None))
+    impl._cpu_cache_pair = MagicMock(return_value=(torch.zeros(1, 128, 1, PACKED_C8_BYTES, dtype=torch.int8), None))
     impl._in_graph_runtime = MagicMock(return_value=False)
     nope = torch.arange(2 * 512, dtype=torch.int8).view(torch.float8_e4m3fn)
     rope = torch.arange(2 * 128, dtype=torch.int8).view(torch.float8_e4m3fn)
     scale = torch.arange(2 * 16, dtype=torch.int8).view(torch.float8_e4m3fn)
     impl._compute_kv_only = MagicMock(return_value=(nope, rope, scale))
-    hot = torch.zeros(1, 256, 1, 656, dtype=torch.int8)
+    hot = torch.zeros(1, 256, 1, PACKED_C8_BYTES, dtype=torch.int8)
     manager = SimpleNamespace(
         topk_buffers_k=[hot],
         offload_new_kv=MagicMock(),
@@ -825,7 +836,7 @@ def test_c8_mtp_exec_kv_writes_each_current_packed_row():
         impl.exec_kv(None, None, None, (None,), torch.tensor([5, 6]), metadata)
 
     expected = impl._pack_c8_kv(rope, nope, scale)
-    torch.testing.assert_close(hot.view(-1, 656)[5:7], expected)
+    torch.testing.assert_close(hot.view(-1, PACKED_C8_BYTES)[5:7], expected)
     manager.offload_new_kv.assert_called_once()
     torch.testing.assert_close(manager.offload_new_kv.call_args.kwargs["k"], expected)
     assert manager.offload_new_kv.call_args.kwargs["has_prefill"] is False
@@ -834,14 +845,14 @@ def test_c8_mtp_exec_kv_writes_each_current_packed_row():
 def test_reshape_sparse_offload_packed_c8_cache():
     spec = SimpleNamespace(
         cache_sparse_sfa_c8=True,
-        page_size_bytes=128 * 656,
+        page_size_bytes=128 * PACKED_C8_BYTES,
         block_size=128,
         num_kv_heads=1,
-        head_size=656,
+        head_size=PACKED_C8_BYTES,
     )
-    raw_npu = torch.zeros(2 * 128 * 656, dtype=torch.int8)
+    raw_npu = torch.zeros(2 * 128 * PACKED_C8_BYTES, dtype=torch.int8)
     raw_host = torch.zeros_like(raw_npu)
-    hot = torch.zeros(1, 256, 1, 656, dtype=torch.int8)
+    hot = torch.zeros(1, 256, 1, PACKED_C8_BYTES, dtype=torch.int8)
     with patch(
         "vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager."
         "allocate_kv_offload_topk_buffer_pair",
@@ -852,12 +863,14 @@ def test_reshape_sparse_offload_packed_c8_cache():
             spec,
             MagicMock(),
             0,
-            SimpleNamespace(),
+            SimpleNamespace(
+                model_config=SimpleNamespace(hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64))
+            ),
             SimpleNamespace(),
         )
 
-    assert result[0].shape == (2, 128, 1, 656)
-    assert result[2].shape == (2, 128, 1, 656)
+    assert result[0].shape == (2, 128, 1, PACKED_C8_BYTES)
+    assert result[2].shape == (2, 128, 1, PACKED_C8_BYTES)
     assert result[0].dtype == result[2].dtype == torch.int8
     assert result[1] is None and result[3] is None and result[5] is None
     assert result[4] is hot
@@ -869,15 +882,15 @@ def test_packed_c8_d2h_uses_one_656_byte_descriptor_per_token():
     manager.packed_c8 = True
     manager.sparse_kv_offload_config = SimpleNamespace(keep_device_kv_cache=False)
     manager.max_num_tokens = 2
-    manager.token_size_bytes_k = 656
+    manager.token_size_bytes_k = PACKED_C8_BYTES
     manager.token_size_bytes_v = 0
     manager.d2h_src_ptrs_npu = torch.zeros(4, dtype=torch.int64)
     manager.d2h_dst_ptrs_npu = torch.zeros(4, dtype=torch.int64)
     manager.d2h_lengths_npu = torch.zeros(4, dtype=torch.int32)
     manager.d2h_size_npu = torch.zeros(1, dtype=torch.int32)
     manager.d2h_token_indices_npu = torch.arange(2, dtype=torch.int64)
-    host = torch.zeros(4 * 128 * 656, dtype=torch.int8)
-    current = torch.zeros(2, 656, dtype=torch.int8)
+    host = torch.zeros(4 * 128 * PACKED_C8_BYTES, dtype=torch.int8)
+    current = torch.zeros(2, PACKED_C8_BYTES, dtype=torch.int8)
     slots = torch.tensor([0, 127], dtype=torch.int64)
     calls = []
 
@@ -903,8 +916,8 @@ def test_packed_c8_d2h_uses_one_656_byte_descriptor_per_token():
     assert len(calls) == 1
     _, dst, lengths, count, _ = calls[0]
     assert int(count.item()) == 2
-    torch.testing.assert_close(lengths[:2], torch.tensor([656, 656], dtype=torch.int32))
-    torch.testing.assert_close(dst[:2], torch.tensor([host.data_ptr(), host.data_ptr() + 127 * 656]))
+    torch.testing.assert_close(lengths[:2], torch.tensor([PACKED_C8_BYTES, PACKED_C8_BYTES], dtype=torch.int32))
+    torch.testing.assert_close(dst[:2], torch.tensor([host.data_ptr(), host.data_ptr() + 127 * PACKED_C8_BYTES]))
 
 
 def test_packed_c8_d2h_batches_65_descriptors_below_memfabric_limit():
@@ -913,15 +926,15 @@ def test_packed_c8_d2h_batches_65_descriptors_below_memfabric_limit():
     manager.packed_c8 = True
     manager.sparse_kv_offload_config = SimpleNamespace(keep_device_kv_cache=True)
     manager.max_num_tokens = 65
-    manager.token_size_bytes_k = 656
+    manager.token_size_bytes_k = PACKED_C8_BYTES
     manager.token_size_bytes_v = 0
     manager.d2h_src_ptrs_npu = torch.zeros(130, dtype=torch.int64)
     manager.d2h_dst_ptrs_npu = torch.zeros(130, dtype=torch.int64)
     manager.d2h_lengths_npu = torch.zeros(130, dtype=torch.int32)
     manager.d2h_size_npu = torch.zeros(1, dtype=torch.int32)
     manager.d2h_token_indices_npu = torch.arange(65, dtype=torch.int64)
-    host = torch.zeros(65 * 128 * 656, dtype=torch.int8)
-    current = torch.zeros(65, 656, dtype=torch.int8)  # noqa: F841
+    host = torch.zeros(65 * 128 * PACKED_C8_BYTES, dtype=torch.int8)
+    current = torch.zeros(65, PACKED_C8_BYTES, dtype=torch.int8)  # noqa: F841
     calls = []
 
     def sparse_copy(src, dst, lengths, count, device):

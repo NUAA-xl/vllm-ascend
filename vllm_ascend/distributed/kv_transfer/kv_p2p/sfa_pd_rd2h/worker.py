@@ -29,6 +29,7 @@ from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
     DSparkContextReceiver,
@@ -509,14 +510,16 @@ class SFAPDRD2HConsumerWorker:
             cpu_pool = self._cpu_pools[pool_idx]
             if cpu_pool is not None:
                 k_cpu, v_cpu = cpu_pool
-                addrs = [k_cpu.data_ptr(), v_cpu.data_ptr()]
-                block_lens = [
-                    k_cpu.element_size() * math.prod(k_cpu.shape[1:]),
-                    v_cpu.element_size() * math.prod(v_cpu.shape[1:]),
-                ]
-                scales = [k_cpu.shape[0] // num_blocks, v_cpu.shape[0] // num_blocks]
+                addrs = [k_cpu.data_ptr()]
+                block_lens = [k_cpu.element_size() * math.prod(k_cpu.shape[1:])]
+                scales = [k_cpu.shape[0] // num_blocks]
+                if v_cpu is not None:
+                    addrs.append(v_cpu.data_ptr())
+                    block_lens.append(v_cpu.element_size() * math.prod(v_cpu.shape[1:]))
+                    scales.append(v_cpu.shape[0] // num_blocks)
             else:
                 addrs, block_lens, scales = [], [], []
+            main_tensor_count = len(addrs)
             groups = [main_group_idx] * len(addrs)
             if indexer_t is not None:
                 addrs.append(indexer_t.data_ptr())
@@ -533,12 +536,13 @@ class SFAPDRD2HConsumerWorker:
                 kv_caches_base_addr=addrs,
                 block_len=block_lens,
                 block_size_scale=scales,
-                main_tensor_count=2 if cpu_pool is not None else 0,
+                main_tensor_count=main_tensor_count,
                 has_indexer=indexer_t is not None,
             )
 
         # Create memfabric engine (no registration)
         self._ensure_engine()
+        self._register_memfabric_destinations(kv_caches)
         self._bind_copy_sfa_tail_destinations()
         read_state = self._build_consumer_read_state()
         # Start MembPullReadThread (ZMQ ROUTER + memfabric read)
@@ -562,6 +566,23 @@ class SFAPDRD2HConsumerWorker:
             len(main_names),
         )
 
+    def _register_memfabric_destinations(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        """Register every local address that the D-side pull thread may write."""
+        manager = self.offload_manager
+        tensors = [
+            *manager.k_caches_cpu,
+            *manager.v_caches_cpu,
+            *manager.topk_buffers_k,
+            *manager.topk_buffers_v,
+        ]
+        # Collect logical caches and manager-owned buffers together. A merged
+        # region may legitimately cover several contiguous K/V or hot-buffer
+        # views, so individual tensor pointers and sizes are not region keys.
+        regions = collect_storage_merged_register_regions({"kv_caches": kv_caches, "offload_manager": tensors})
+        validate_register_region_count(regions)
+        global_memfabric_te.register_buffer(regions.ptrs, regions.lengths)
+        logger.info("SFAPDRD2H D-side registered %d MemFabric destination regions", len(regions.ptrs))
+
     def _bind_copy_sfa_tail_destinations(self) -> None:
         """Publish rank-local topk buffer bases for circular-tail D2D."""
         manager = self.offload_manager
@@ -576,10 +597,14 @@ class SFAPDRD2HConsumerWorker:
 
         topk_k = manager.topk_buffers_k
         topk_v = manager.topk_buffers_v
-        if not topk_k or not topk_v:
+        if not topk_k:
             raise RuntimeError("fused_copy_sfa PD tail D2D requires registered topk buffers")
         self._topk_k_bases = [int(tensor.data_ptr()) for tensor in topk_k]
-        self._topk_v_bases = [int(tensor.data_ptr()) for tensor in topk_v]
+        self._topk_v_bases = (
+            []
+            if topk_v is None or all(tensor is None for tensor in topk_v)
+            else [int(tensor.data_ptr()) for tensor in topk_v]
+        )
         self._copy_sfa_block_size = int(manager.block_size)
         self._topk_row_tokens = int(topk_k[0].shape[1])
         self._topk_hot_tokens = self._topk_row_tokens - COPY_SFA_TAIL_BLOCKS * self._copy_sfa_block_size
@@ -796,6 +821,8 @@ class SFAPDRD2HProducerWorker:
                 layer2group_ids[layer_name] = group_idx
 
         num_blocks = self.kv_cache_config.num_blocks
+        hf_config = self.vllm_config.model_config.hf_text_config
+        packed_c8_bytes = get_sfa_qsfa_packed_head_dim(hf_config.kv_lora_rank, hf_config.qk_rope_head_dim)
         draft_names = set(self.dspark_draft_layer_names)
         target_caches = {name: cache for name, cache in kv_caches.items() if name not in draft_names}
         main_by_layer = {_layer_idx(name): name for name in target_caches if "indexer" not in name.lower()}
@@ -811,6 +838,8 @@ class SFAPDRD2HProducerWorker:
             if not isinstance(cache_or_caches, (list, tuple)):
                 cache_or_caches = (cache_or_caches,)
             for single_kv_cache in cache_or_caches:
+                if single_kv_cache is None:
+                    continue
                 tensor_num_blocks = single_kv_cache.shape[0]
                 if tensor_num_blocks % num_blocks != 0:
                     raise ValueError("The external block size must be an integer multiple of the kernel block size.")
@@ -823,10 +852,31 @@ class SFAPDRD2HProducerWorker:
             layer_meta = LayerMetadata([], [], [], [])
             _append_cache_tensors(layer_meta, target_caches[main_name], layer2group_ids[main_name])
             layer_meta.main_tensor_count = len(layer_meta.kv_caches_base_addr)
-            if layer_meta.main_tensor_count != 2:
+            main_cache = target_caches[main_name]
+            main_tensors = main_cache if isinstance(main_cache, (list, tuple)) else (main_cache,)
+            main_tensors = tuple(tensor for tensor in main_tensors if tensor is not None)
+            # Some producer-side spec transforms do not preserve the private
+            # packed-C8 marker. The physical single-plane layout is authoritative.
+            physical_packed_c8 = (
+                len(main_tensors) == 1
+                and main_tensors[0].dtype in (torch.int8, torch.float8_e4m3fn)
+                and main_tensors[0].ndim >= 2
+                and main_tensors[0].shape[-1] == packed_c8_bytes
+            )
+            packed_c8 = physical_packed_c8 or any(
+                bool(getattr(spec, "cache_sparse_sfa_c8", False)) for spec in self.kv_cache_specs
+            )
+            expected_main_count = 1 if packed_c8 else 2
+            if layer_meta.main_tensor_count != expected_main_count:
+                layout = "one packed-C8 tensor" if packed_c8 else "main K/V tensors"
+                main_layout = [
+                    (str(tensor.dtype), tuple(tensor.shape), tuple(tensor.stride())) for tensor in main_tensors
+                ]
+                spec_c8_flags = [bool(getattr(spec, "cache_sparse_sfa_c8", False)) for spec in self.kv_cache_specs]
                 raise RuntimeError(
-                    f"SFAPD producer layer {main_name} must expose main K/V tensors, "
-                    f"got {layer_meta.main_tensor_count} tensor(s)"
+                    f"SFAPD producer layer {main_name} must expose {layout}, "
+                    f"got {layer_meta.main_tensor_count} tensor(s); "
+                    f"main_layout={main_layout}, spec_c8_flags={spec_c8_flags}"
                 )
             indexer_name = indexer_by_layer.get(physical_idx)
             if indexer_name is not None:

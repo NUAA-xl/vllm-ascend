@@ -10,6 +10,7 @@ import regex as re
 import torch
 
 from vllm_ascend.attention.sfa_kv_offload import (
+    COPY_SFA_C8_PACKED_KV_BYTES,
     COPY_SFA_TAIL_BLOCKS,
     COPY_SFA_TAIL_TOKENS,
     LIM_CACHE_BLOCK_SIZE,
@@ -21,6 +22,7 @@ from vllm_ascend.attention.sfa_kv_offload import (
     _validate_fused_copy_sfa_config,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadataBuilder
+from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -56,6 +58,36 @@ def test_copy_sfa_alignment_is_derived_from_circular_tail_layout():
     largest_aligned = LIM_MAX_HOT_TOKENS // COPY_SFA_TAIL_TOKENS * COPY_SFA_TAIL_TOKENS
     assert largest_aligned <= LIM_MAX_HOT_TOKENS < largest_aligned + COPY_SFA_TAIL_TOKENS
     assert largest_aligned >= LIM_MAX_QUERY_ROWS * LIM_TOPK
+
+
+def test_copy_sfa_c8_row_bytes_match_cpp_contract():
+    header = (
+        REPO_ROOT
+        / "csrc/attention/fused_quant_scatter_copy_sparse_flash_attention/op_kernel"
+        / "fused_quant_scatter_copy_sparse_flash_attention_contract.h"
+    )
+    matches = re.findall(
+        r"\bconstexpr\s+uint32_t\s+PACKED_KV_ROW_BYTES\s*=\s*(\d+)U?\s*;",
+        header.read_text(encoding="utf-8"),
+    )
+    assert len(matches) == 1
+    assert int(matches[0]) == COPY_SFA_C8_PACKED_KV_BYTES
+
+
+def test_fused_copy_sfa_rejects_unsupported_packed_c8_layout():
+    cfg = SimpleNamespace(use_fused_copy_sfa=True, topk=LIM_TOPK, topk_buffer_size=4096)
+
+    def runtime(rope_dim):
+        return SimpleNamespace(
+            speculative_config=None,
+            cache_config=SimpleNamespace(cache_dtype="fp8"),
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=rope_dim)),
+        )
+
+    assert get_sfa_qsfa_packed_head_dim(512, 64) == COPY_SFA_C8_PACKED_KV_BYTES
+    _validate_fused_copy_sfa_config(runtime(64), cfg)
+    with pytest.raises(ValueError, match="656-byte KV rows"):
+        _validate_fused_copy_sfa_config(runtime(0), cfg)
 
 
 @pytest.mark.parametrize("builder", [False, True])
