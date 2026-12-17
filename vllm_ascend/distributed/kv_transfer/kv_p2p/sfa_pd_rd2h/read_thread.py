@@ -67,6 +67,7 @@ class ConsumerReadState:
     dspark_context_receiver: DSparkContextReceiver | None = None
     dspark_draft_kv_metadata: dict[str, DraftKVCacheMetadata] = field(default_factory=dict)
     dspark_draft_blocks_by_req: dict[str, dict[int, tuple[int, ...]]] = field(default_factory=dict)
+    replicated_main: bool = False
 
 
 def _coalesce_desc(
@@ -867,8 +868,8 @@ class MembPullReadThread(threading.Thread):
         n_main = 0
         n_indexer = 0
 
-        # Main MLA is replicated across P ranks and already split across D TP; only the
-        # group's first contributor pulls it, so it is neither duplicated nor fine-split.
+        # One contributor supplies main KV. Shared host destinations partition
+        # blocks across D ranks, while each rank-local HBM needs every block.
         pull_main = (
             layer["k_cpu_ptr"] is not None
             and (layer.get("packed_c8", False) or layer["v_cpu_ptr"] is not None)
@@ -879,7 +880,7 @@ class MembPullReadThread(threading.Thread):
                 f"MembPull main block count mismatch for req {ext_req_id}: "
                 f"P={len(p_main_block_ids)}, D={len(d_main_ids)}"
             )
-        if pull_main:
+        if pull_main and not state.replicated_main:
             owned_start, owned_end = _tp_block_range(
                 len(d_main_ids),
                 self.tp_rank,
@@ -1100,7 +1101,7 @@ class MembPullReadThread(threading.Thread):
                     group_member_idx == 0
                     and layer["k_cpu_ptr"] is not None
                     and (layer.get("packed_c8", False) or layer["v_cpu_ptr"] is not None)
-                    and owned_main_end > owned_main_start
+                    and (bool(p_main_block_ids) if self._state.replicated_main else owned_main_end > owned_main_start)
                 )
                 owns_requested_indexer = (
                     layer["indexer"] is not None and read_info is not None and bool(read_info["d_indexer_ids"])
