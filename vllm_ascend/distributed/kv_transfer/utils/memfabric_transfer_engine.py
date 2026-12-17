@@ -24,6 +24,24 @@ _VALID_MEMFABRIC_TRANSFER_PROTOCOLS = ("sdma", "device_rdma", "device_urma")
 _DEFAULT_MEMFABRIC_TRANSFER_PROTOCOL = "sdma"
 
 
+def _merge_urma_registration_ranges(ptrs: list[int], sizes: list[int]) -> list[tuple[int, int]]:
+    """Keep logical addresses intact. Only merge MRs whose 2 MiB pages overlap."""
+    if len(ptrs) != len(sizes):
+        raise ValueError("Mismatched MemFabric ranges")
+    page = 1 << 21
+    spans: list[tuple[int, int]] = []
+    for start, size in sorted(zip(ptrs, sizes)):
+        if start <= 0 or size <= 0:
+            raise ValueError("Invalid MemFabric range")
+        end = start + size
+        if spans and start // page <= (spans[-1][1] - 1) // page:
+            base, prev_end = spans[-1]
+            spans[-1] = (base, max(prev_end, end))
+        else:
+            spans.append((start, end))
+    return [(start, end - start) for start, end in spans]
+
+
 class MemfabricBackend:
     """Normalize the MemFabric API used by the SFA PD connector."""
 
@@ -211,7 +229,11 @@ class GlobalMemfabricTE:
                 raise RuntimeError("MemFabric transfer engine must be initialized")
             if self._is_buffer_registered:
                 return
-            for ptr, size in zip(ptrs, sizes):
+            ranges = list(zip(ptrs, sizes))
+            if self._role == MEMFABRIC_ROLE_DECODE and self._transfer_protocol == "device_urma":
+                ranges = _merge_urma_registration_ranges(ptrs, sizes)
+                logger.info("MemFabric D URMA registration: %d original, %d merged regions", len(ptrs), len(ranges))
+            for ptr, size in ranges:
                 ret = self._engine.register_memory(ptr, size)
                 if ret != 0:
                     raise RuntimeError(f"MemFabric memory registration failed with ret_value={ret}")
