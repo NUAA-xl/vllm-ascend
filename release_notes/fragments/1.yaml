@@ -1,0 +1,6 @@
+pr: 1
+entries:
+  - category: bugfix
+    text: Fixed an overlapping memory registration error that could prevent sparse Decode from starting with MemFabric device_urma on Ascend 950PR.
+  - category: feature
+    text: Added an experimental TP2 HBM baseline for packed-C8 SFA with MemFabric device_urma. Set dense_hbm_control to true in the Decode connector's kv_connector_extra_config and disable sparse KV offload.

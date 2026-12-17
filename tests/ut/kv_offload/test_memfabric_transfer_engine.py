@@ -13,6 +13,7 @@ from vllm_ascend.distributed.kv_transfer.utils.memfabric_transfer_engine import 
     MEMFABRIC_ROLE_DECODE,
     MEMFABRIC_ROLE_PREFILL,
     GlobalMemfabricTE,
+    _merge_urma_registration_ranges,
 )
 
 
@@ -111,6 +112,48 @@ def test_memfabric_registers_each_region_only_once():
         call(100, 10),
         call(200, 20),
     ]
+
+
+@pytest.mark.parametrize(
+    "role,protocol,merge",
+    [
+        (MEMFABRIC_ROLE_DECODE, "device_urma", True),
+        (MEMFABRIC_ROLE_PREFILL, "device_urma", False),
+        (MEMFABRIC_ROLE_DECODE, "device_rdma", False),
+        (MEMFABRIC_ROLE_DECODE, "sdma", False),
+    ],
+)
+def test_registration_handles_urma_page_overlap_only_for_decode(role, protocol, merge):
+    raw_engine = MagicMock()
+    raw_engine.get_rpc_port.return_value = 23456
+    raw_engine.initialize.return_value = 0
+    raw_engine.register_memory.return_value = 0
+    manager = GlobalMemfabricTE()
+    manager.configure(role=role, device_id=0, transfer_protocol=protocol)
+    with patch.dict(sys.modules, {"memfabric_hybrid": _fake_memfabric(raw_engine)}):
+        manager.get_transfer_engine("127.0.0.1")
+
+    # Packed C8 spans may be disjoint even though their 2 MiB registrations overlap.
+    page = 2 * 1024 * 1024
+    ptrs = [3 * page, page + 32, 2 * page + 32, page + 64, 6 * page]
+    sizes = [page, page, page - 32, 64, 128]
+    manager.register_buffer(ptrs, sizes)
+    manager.register_buffer(ptrs, sizes)
+    expected = [call(page + 32, 2 * page - 32), call(3 * page, page), call(6 * page, 128)]
+    assert raw_engine.register_memory.call_args_list == (expected if merge else [call(*p) for p in zip(ptrs, sizes)])
+
+
+def test_urma_registration_merges_chained_packed_c8_buffers():
+    # Width and stride reproduce the 64K TP2 decode cache layout.
+    size = 20 * (13056 + 256) * 656
+    base = 0x400F6032C000
+    assert _merge_urma_registration_ranges([base + size, base - size, base], [size] * 3) == [(base - size, 3 * size)]
+
+
+@pytest.mark.parametrize("ptrs,sizes", [([0], [1]), ([1], [0]), ([1], [-1]), ([1], [])])
+def test_urma_registration_rejects_invalid_ranges(ptrs, sizes):
+    with pytest.raises(ValueError):
+        _merge_urma_registration_ranges(ptrs, sizes)
 
 
 def test_memfabric_rejects_registration_shape_mismatch():

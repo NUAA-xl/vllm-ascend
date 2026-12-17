@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """PD-disaggregated SFA Remote D2H KV-transfer connector.
 
-This connector is dedicated to decode offload. On the Decode node
-(``kv_consumer``), remote Prefill exposes its KV and Decode pulls the bulk MLA
-KV directly into a CPU pinned offload pool; the indexer KV lands in HBM. The
-CPU pool and sparse resident-cache load path are owned by
-:class:`SparseKVOffloadManager`.
+Prefill exposes paged KV. Decode normally pulls main KV into a pinned
+CPU pool managed by :class:`SparseKVOffloadManager`. With the TP2 HBM
+control enabled, each Decode rank pulls all packed main KV into its own
+NPU cache. Indexer KV stays rank-local in both cases.
 """
 
 from typing import TYPE_CHECKING, Any
@@ -72,8 +71,8 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         # SFA path is layer-wise on both sides.
         self.use_layerwise = vllm_config.kv_transfer_config.kv_connector_extra_config.get("use_layerwise", True)
         self.engine_id = vllm_config.kv_transfer_config.engine_id
-        # Decode offload is asymmetric: P exposes regular paged KV while D owns
-        # the SparseKVOffloadManager CPU pool.
+        # P exposes paged KV. D normally owns the shared CPU pool, except
+        # when explicitly comparing against rank-local HBM on TP2.
         from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 
         # AscendConfig may not be initialized yet at connector construction
@@ -85,9 +84,22 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
                 "SfaRemoteD2HConnector producer (P) must run with sparse_kv_offload_config.enabled=false."
             )
         if self.is_consumer:
-            assert decode_offload_enabled, (
-                "SfaRemoteD2HConnector consumer (D) must run with sparse_kv_offload_config.enabled=true."
-            )
+            extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+            dense = extra.get("dense_hbm_control", False)
+            if not isinstance(dense, bool):
+                raise ValueError("dense_hbm_control must be a boolean")
+            if dense:
+                protocol = extra.get("memfabric_transfer_protocol")
+                if (
+                    extra.get("transfer_backend", "memfabric") != "memfabric"
+                    or not isinstance(protocol, str)
+                    or protocol.strip().lower() != "device_urma"
+                ):
+                    raise ValueError("dense_hbm_control requires MemFabric device_urma")
+                if decode_offload_enabled or vllm_config.parallel_config.tensor_parallel_size != 2:
+                    raise ValueError("dense_hbm_control requires TP2 with sparse KV offload disabled")
+            elif not decode_offload_enabled:
+                raise ValueError("Enable sparse KV offload on D or explicitly select dense_hbm_control for TP2")
 
         if role == KVConnectorRole.SCHEDULER:
             # Producer scheduler prepares P-side metadata; consumer scheduler

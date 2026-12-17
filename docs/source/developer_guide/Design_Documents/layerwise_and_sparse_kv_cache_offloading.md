@@ -74,10 +74,20 @@ through MemFabric. Optional LIC8 scale data follows the indexer destination.
 The MemFabric data path is selected at launch through
 `kv_connector_extra_config["memfabric_transfer_protocol"]` instead of hardware
 detection: `sdma` (default) and `device_rdma` target A3 series nodes, while
-`device_urma` is the connector protocol for 950PR&950DT Products nodes. Connector
-protocol availability does not imply sparse Decode offload support: sparse
-Decode offload rejects 950PR&950DT Products. Prefill and Decode must use the same
-protocol.
+`device_urma` selects URMA on Ascend 950PR and 950DT. Prefill and Decode must
+use the same protocol.
+
+For an experimental packed-C8 baseline on Ascend 950PR, set
+`dense_hbm_control` to `true` in the Decode connector's
+`kv_connector_extra_config`. This requires `transfer_backend=memfabric`,
+`memfabric_transfer_protocol=device_urma`, Decode TP2 and
+`sparse_kv_offload_config.enabled=false`. Each Decode rank reads **all**
+main KV blocks directly into its own HBM. This option changes KV residency
+only. The model still uses sparse attention.
+
+For the offload run, leave `dense_hbm_control` unset (default `false`) and
+enable sparse KV offload on Decode. TP ranks divide the main KV reads into
+the shared host pool. Indexer data stays rank-local in both runs.
 
 ### Transfer granularity
 

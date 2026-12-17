@@ -6,6 +6,7 @@ D (``kv_consumer``): binds to :class:`SparseKVOffloadManager`'s TP-shared CPU
 KV pool and receives indexer KV into rank-local HBM. Every TP rank pulls a
 disjoint part of main MLA KV and its rank-local indexer KV. Decode KV continues
 to be written directly to the same CPU pool by the decode-offload manager.
+The optional TP2 control pulls the full packed main KV into each rank's HBM.
 
 P (``kv_producer``): registers its HBM KV with memfabric and runs a pull-mode
 sending thread that notifies D to read (no RDMA push). A per-layer
@@ -224,10 +225,14 @@ class SFAPDRD2HConsumerWorker:
     # Producers use :class:`SFAPDRD2HProducerWorker`.
     # ------------------------------------------------------------------
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
-        """Bind MemFabric destinations owned by SparseKVOffloadManager."""
+        """Bind shared offload buffers or the explicit TP2 HBM control."""
         assert _resolve_kv_transfer_backend(self.vllm_config) == BACKEND_MEMFABRIC, (
             "SfaRemoteD2HConnector D side supports memfabric pull only (set transfer_backend=memfabric)."
         )
+        extra = self.vllm_config.kv_transfer_config.kv_connector_extra_config or {}
+        if extra.get("dense_hbm_control", False):
+            self._register_memfabric_pull(kv_caches, dense=True)
+            return
         self.offload_manager = get_sparse_kv_offload_manager()
         if not hasattr(self.offload_manager, "offload_layer_names"):
             raise RuntimeError(
@@ -431,8 +436,8 @@ class SFAPDRD2HConsumerWorker:
         return result or None
 
     def _build_consumer_read_state(self) -> ConsumerReadState:
-        assert self.offload_manager is not None
         return ConsumerReadState(
+            replicated_main=self.offload_manager is None,
             num_blocks=self.kv_cache_config.num_blocks,
             tp_size=self.vllm_config.parallel_config.tensor_parallel_size,
             layer_metadata=self.layer_metadata,
@@ -443,7 +448,11 @@ class SFAPDRD2HConsumerWorker:
             indexer_tensors=self._indexer_tensors,
             indexer_scale_tensors=self._indexer_scale_tensors,
             dest_blocks_by_req=self._dest_blocks_by_req,
-            get_offload_layer_id=self.offload_manager._get_offload_layer_id,
+            get_offload_layer_id=(
+                self.offload_manager._get_offload_layer_id
+                if self.offload_manager is not None
+                else self._main_name_to_idx.__getitem__
+            ),
             copy_sfa_tail_by_req=self._copy_sfa_tail_by_req,
             topk_k_bases=self._topk_k_bases,
             topk_v_bases=self._topk_v_bases,
@@ -454,25 +463,7 @@ class SFAPDRD2HConsumerWorker:
             dspark_draft_blocks_by_req=self._dspark_draft_blocks_by_req,
         )
 
-    def _register_memfabric_pull(
-        self,
-        kv_caches: dict[str, torch.Tensor],
-    ) -> None:
-        """Start D pull thread with manager CPU KV and rank-local indexer HBM."""
-        assert self.offload_manager is not None
-        assert self.kv_cache_config is not None
-        num_blocks = self.kv_cache_config.num_blocks
-        main_names = list(self.offload_manager.offload_layer_names)
-        draft_names = set(self.dspark_draft_layer_names)
-        indexer_by_layer = {
-            _layer_idx(name): name for name in kv_caches if "indexer" in name.lower() and name not in draft_names
-        }
-        if draft_names:
-            self.dspark_draft_kv_metadata = build_draft_kv_metadata(self.kv_cache_config, kv_caches)
-
-        # Store layer info for MembPullReadThread
-        self._main_names = main_names
-        self._main_name_to_idx = {n: i for i, n in enumerate(main_names)}
+    def _bind_shared_main(self, main_names: list[str]) -> None:
         k_caches_cpu = self.offload_manager.k_caches_cpu
         v_caches_cpu = self.offload_manager.v_caches_cpu
         gvas_k = self.offload_manager.gvas_k_bases
@@ -489,6 +480,66 @@ class SFAPDRD2HConsumerWorker:
             self._cpu_pools = list(zip(k_caches_cpu, v_caches_cpu))
         else:
             self._cpu_pools = [None] * len(main_names)
+
+    def _bind_replicated_main(self, kv_caches, main_names: list[str], num_blocks: int) -> None:
+        """Use the rank's existing packed cache as the READ destination."""
+        hf = self.vllm_config.model_config.hf_text_config
+        width = get_sfa_qsfa_packed_head_dim(hf.kv_lora_rank, hf.qk_rope_head_dim)
+        if not main_names or num_blocks <= 0:
+            raise ValueError("dense_hbm_control requires a nonempty main KV cache")
+        self._cpu_pools = []
+        self._main_gva_bases = []
+        self._main_block_lens = []
+        for name in main_names:
+            cache = kv_caches[name]
+            planes = cache if isinstance(cache, (tuple, list)) else (cache,)
+            planes = [plane for plane in planes if plane is not None and plane.numel()]
+            if len(planes) != 1:
+                raise ValueError(f"Expected one packed main plane for {name}")
+            buf = planes[0]
+            if (
+                buf.device.type != "npu"
+                or not buf.is_contiguous()
+                or len(buf.shape) < 2
+                or buf.shape[-1] != width
+                or buf.element_size() != 1
+                or buf.shape[0] % num_blocks
+            ):
+                raise ValueError(f"Unsupported packed main view for {name}: {buf.shape}/{buf.stride()}")
+            self._cpu_pools.append((buf, None))
+            self._main_gva_bases.append((buf.data_ptr(), None))
+            self._main_block_lens.append((buf.numel() // num_blocks, 0))
+        logger.info("TP2 dense control: MemFabric READ of %d packed main layers into rank-local HBM", len(main_names))
+
+    def _register_memfabric_pull(
+        self,
+        kv_caches: dict[str, torch.Tensor],
+        *,
+        dense: bool = False,
+    ) -> None:
+        """Bind main and indexer destinations before starting the pull thread."""
+        assert dense or self.offload_manager is not None
+        assert self.kv_cache_config is not None
+        num_blocks = self.kv_cache_config.num_blocks
+        draft_names = set(self.dspark_draft_layer_names)
+        main_names = (
+            sorted((n for n in kv_caches if "indexer" not in n.lower() and n not in draft_names), key=_layer_idx)
+            if dense
+            else list(self.offload_manager.offload_layer_names)
+        )
+        indexer_by_layer = {
+            _layer_idx(name): name for name in kv_caches if "indexer" in name.lower() and name not in draft_names
+        }
+        if draft_names:
+            self.dspark_draft_kv_metadata = build_draft_kv_metadata(self.kv_cache_config, kv_caches)
+
+        # Store layer info for MembPullReadThread
+        self._main_names = main_names
+        self._main_name_to_idx = {n: i for i, n in enumerate(main_names)}
+        if dense:
+            self._bind_replicated_main(kv_caches, main_names, num_blocks)
+        else:
+            self._bind_shared_main(main_names)
         self._indexer_tensors = []
         self._indexer_scale_tensors: list[torch.Tensor | None] = []
         for main_name in main_names:
@@ -561,7 +612,7 @@ class SFAPDRD2HConsumerWorker:
             self._mf_read_thread.stop()
             raise RuntimeError("SFAPD D-side read thread failed during startup") from error
         logger.info(
-            "SFAPDRD2H D-side registered (memfabric pull): %d indexer + %d TP-shared main layers",
+            "SFAPDRD2H D-side registered (memfabric pull): %d indexer + %d main layers",
             sum(t is not None for t in self._indexer_tensors),
             len(main_names),
         )
@@ -569,12 +620,16 @@ class SFAPDRD2HConsumerWorker:
     def _register_memfabric_destinations(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Register every local address that the D-side pull thread may write."""
         manager = self.offload_manager
-        tensors = [
-            *manager.k_caches_cpu,
-            *manager.v_caches_cpu,
-            *manager.topk_buffers_k,
-            *manager.topk_buffers_v,
-        ]
+        tensors = (
+            []
+            if manager is None
+            else [
+                *manager.k_caches_cpu,
+                *manager.v_caches_cpu,
+                *manager.topk_buffers_k,
+                *manager.topk_buffers_v,
+            ]
+        )
         # Collect logical caches and manager-owned buffers together. A merged
         # region may legitimately cover several contiguous K/V or hot-buffer
         # views, so individual tensor pointers and sizes are not region keys.

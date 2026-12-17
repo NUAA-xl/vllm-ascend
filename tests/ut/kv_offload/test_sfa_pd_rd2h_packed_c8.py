@@ -20,6 +20,7 @@ def _state():
     return SimpleNamespace(
         num_blocks=1,
         tp_size=1,
+        replicated_main=False,
         layer_metadata={},
         main_name_to_idx={"layer": 0},
         cpu_pools=[(object(), None)],
@@ -288,3 +289,133 @@ def test_producer_filters_none_and_publishes_single_main_tensor(spec_c8, packed_
     assert metadata.main_tensor_count == 1
     assert len(metadata.kv_caches_base_addr) == 1
     assert metadata.block_len == [128 * packed_dim]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("replicated", [False, True])
+@pytest.mark.parametrize("count,offset", [(1, 0), (3, 5), (7, 128), (512, 0)])
+def test_tp2_packed_main_read_ownership(rank, replicated, count, offset):
+    thread = _thread()
+    thread.tp_rank = rank
+    thread._state.tp_size = 2
+    thread._state.replicated_main = replicated
+    ids = list(range(1, offset + count + 1))
+    thread._state.dest_blocks_by_req["req"] = (ids, ids)
+    layer = thread._resolve_read_layer("layer", _meta())
+    layer["indexer"] = dict(p_dsa_base=0x30000000, d_base=0x40000000, block_len=16384, shape=(1024, 128, 1, 128))
+    layer["scale"] = dict(p_scale_base=0x50000000, d_scale_base=0x60000000, block_len=512)
+    indexer_ids = []
+    for contributor in range(4):
+        local, peer, sizes, info = thread._build_req_descriptors(
+            layer, "req", ids[offset:], ids[offset:], True, offset, offset, contributor, 4
+        )
+        assert len(local) == len(peer) == len(sizes)
+        assert all(size > 0 for size in sizes)
+        if contributor:
+            assert info["n_main"] == 0
+        else:
+            split = offset + (count + 1) // 2
+            expected = ids[offset:]
+            if not replicated:
+                expected = ids[offset:split] if rank == offset % 2 else ids[split:]
+            assert info["n_main"] == len(expected)
+            assert info["d_main_ids"] == expected
+            if replicated:
+                assert sizes[0] == count * 128 * PACKED_C8_BYTES
+        indexer_ids.extend(info["d_indexer_ids"])
+    assert sorted(indexer_ids) == ids[offset:]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_tp2_hbm_control_binds_rank_local_packed_cache(rank):
+    name = "model.layers.0.self_attn.attn"
+    indexer = name + ".indexer"
+    extra = dict(transfer_backend="memfabric", memfabric_transfer_protocol="device_urma", dense_hbm_control=True)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=2, data_parallel_rank=0),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)),
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config=extra, kv_port=20050),
+    )
+    groups = [SimpleNamespace(layer_names=[name]), SimpleNamespace(layer_names=[indexer])]
+    cache_config = SimpleNamespace(num_blocks=4, kv_cache_groups=groups)
+    path = "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker"
+    with (
+        patch(path + ".get_tensor_model_parallel_rank", return_value=rank),
+        patch(path + ".get_ip", return_value="127.0.0.1"),
+    ):
+        worker = SFAPDRD2HConsumerWorker(config, False, cache_config)
+
+    addr = (rank + 1) * 0x10000000
+    buf = MagicMock(shape=(4, 128, 1, PACKED_C8_BYTES))
+    buf.device.type = "npu"
+    buf.numel.return_value = 4 * 128 * PACKED_C8_BYTES
+    buf.element_size.return_value = 1
+    buf.is_contiguous.return_value = True
+    buf.data_ptr.return_value = addr
+    caches = {name: (buf, None), indexer: (torch.zeros(4, 128, 1, 128, dtype=torch.int8),)}
+    worker.engine = MagicMock()
+    with (
+        patch(path + ".MembPullReadThread") as reader,
+        patch.object(worker, "_register_memfabric_destinations") as register,
+    ):
+        reader.return_value.startup_error = None
+        worker.register_kv_caches(caches)
+        register.assert_called_once_with(caches)
+        state = reader.call_args.kwargs["state"]
+    assert state.replicated_main
+    assert state.get_offload_layer_id(name) == 0
+    assert state.main_gva_bases == [(addr, None)]
+    assert state.main_block_lens == [(128 * PACKED_C8_BYTES, 0)]
+    assert state.indexer_tensors[0] is caches[indexer][0]
+    assert not state.topk_k_bases
+    with pytest.raises(ValueError, match="one packed main plane"):
+        worker._bind_replicated_main({name: (buf, buf)}, [name], 4)
+    buf.is_contiguous.return_value = False
+    with pytest.raises(ValueError, match="Unsupported packed main view"):
+        worker._bind_replicated_main(caches, [name], 4)
+
+
+@pytest.mark.parametrize(
+    "dense,enabled,tp_size,protocol,valid",
+    [
+        (False, True, 2, "device_urma", True),
+        (False, True, 1, "sdma", True),
+        (True, False, 2, "device_urma", True),
+        (True, False, 1, "device_urma", False),
+        (True, True, 2, "device_urma", False),
+        (False, False, 2, "device_urma", False),
+        ("false", False, 2, "device_urma", False),
+        (True, False, 2, "sdma", False),
+        (True, False, 2, None, False),
+    ],
+)
+def test_consumer_hbm_control_config(dense, enabled, tp_size, protocol, valid):
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
+
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import connector
+
+    extra = dict(transfer_backend="memfabric", memfabric_transfer_protocol=protocol, dense_hbm_control=dense)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+        kv_transfer_config=SimpleNamespace(
+            kv_role="kv_consumer",
+            is_kv_producer=False,
+            is_kv_consumer=True,
+            engine_id="decode",
+            kv_connector_extra_config=extra,
+        ),
+    )
+    with (
+        patch.object(KVConnectorBase_V1, "__init__", return_value=None),
+        patch("vllm_ascend.ascend_config.init_ascend_config"),
+        patch("vllm_ascend.ascend_config.get_ascend_config") as ascend_config,
+        patch.object(connector, "SFAPDRD2HScheduler") as scheduler,
+    ):
+        ascend_config.return_value.sparse_kv_offload_config.enabled = enabled
+        if valid:
+            instance = connector.SfaRemoteD2HConnector(config, KVConnectorRole.SCHEDULER)
+            assert instance.connector_scheduler is scheduler.return_value
+        else:
+            with pytest.raises(ValueError, match="dense_hbm_control"):
+                connector.SfaRemoteD2HConnector(config, KVConnectorRole.SCHEDULER)
+            scheduler.assert_not_called()
