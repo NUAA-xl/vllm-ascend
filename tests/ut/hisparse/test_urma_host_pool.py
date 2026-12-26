@@ -196,7 +196,7 @@ def test_pd_auto_fallback_cleans_up_and_creates_mte_once(local_pool, monkeypatch
 
     backing = torch.full((64,), 3, dtype=torch.int8)
     backing._hisparse_registration = NS(tensor=backing, _urma_pool=None, device_ptr=0x4000)
-    mte = Mock(return_value=NS(base_tensor=backing))
+    mte = Mock(return_value=NS())
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
 
     trace = Mock()
@@ -204,9 +204,8 @@ def test_pd_auto_fallback_cleans_up_and_creates_mte_once(local_pool, monkeypatch
     trace.attach_mock(arena.uninitialize, "uninitialize")
     trace.attach_mock(mte, "mte")
 
-    manager = host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True, allow_urma_fallback=True)
-    assert manager.source.numel() == 31
-    assert manager.source._hisparse_registration._urma_pool is None
+    with pytest.raises(RuntimeError, match="not implemented yet"):
+        host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True, allow_urma_fallback=True)
     assert host_pool._pd_urma_owners == []
     mte.assert_called_once_with([31], group=None)
     expected_calls = (

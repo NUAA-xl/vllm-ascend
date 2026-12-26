@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Exercise inherited worker synchronization without replacing Core methods."""
 
+import ctypes
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -220,17 +221,27 @@ def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch
     ],
 )
 def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, device_type, batch_size):
-    import sys
-
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
     submit = Mock()
-    sparse_copy = Mock(return_value=0)
-    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", submit, raising=False)
-    monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=NS(sparse_copy=sparse_copy)))
+    calls = []
 
+    def sparse_copy(src_ptrs, dst_ptrs, len_ptrs, count_ptr, stream):
+        calls.append(
+            (
+                torch.frombuffer((ctypes.c_int64 * batch_size).from_address(src_ptrs), dtype=torch.int64).tolist(),
+                torch.frombuffer((ctypes.c_int64 * batch_size).from_address(dst_ptrs), dtype=torch.int64).tolist(),
+                torch.frombuffer((ctypes.c_int32 * batch_size).from_address(len_ptrs), dtype=torch.int32).tolist(),
+                torch.frombuffer((ctypes.c_int32 * 1).from_address(count_ptr), dtype=torch.int32).tolist(),
+                stream,
+            )
+        )
+        return 0
+
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", submit, raising=False)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda *args, **kwargs: NS(npu_stream=7))
     page_bytes = (1152 if device_type == "A3" else 656) * 128
     offsets = torch.arange(batch_size, dtype=torch.int64) * page_bytes + 16
     source = 4096 + offsets
@@ -244,20 +255,25 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
     worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
     worker.backend = AscendHiSparseBackend()
     worker.is_host_writer = False
-    mapping = NS(host_address=4096, device_ptr=device_base, device=torch.device("cpu"))
+    store = NS(sparse_copy=sparse_copy)
+    mapping = NS(
+        host_address=4096,
+        device_ptr=device_base,
+        device=torch.device("cpu"),
+        memcache_store=store,
+    )
     worker.shared_host_region = NS(base_tensor=NS(_hisparse_registration=mapping))
 
     worker._restore_pages([object()])
 
     submit.assert_not_called()
-    sparse_copy.assert_called_once()
-    src, dst, lengths, count, device = sparse_copy.call_args.args
-    assert src.tolist() == (device_base + offsets).tolist()
-    assert dst.tolist() == destination.tolist()
-    assert lengths.dtype == count.dtype == torch.int32
-    assert lengths.tolist() == [page_bytes] * batch_size
-    assert count.tolist() == [batch_size]
-    assert device == mapping.device
+    (call,) = calls
+    src, dst, lengths, count, stream = call
+    assert src == (device_base + offsets).tolist()
+    assert dst == destination.tolist()
+    assert lengths == [page_bytes] * batch_size
+    assert count == [batch_size]
+    assert stream == 7
     assert source.tolist() == (4096 + offsets).tolist()
 
     worker.backend.swap_blocks_batch(source, destination, sizes)

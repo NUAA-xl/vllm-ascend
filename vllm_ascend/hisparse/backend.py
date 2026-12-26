@@ -351,7 +351,9 @@ class AscendHiSparseBackend(HiSparseBackend):
     def _restore_mapped_pages(
         self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor, mapping: MappedHostTensor
     ) -> None:
-        from memfabric_hybrid import offload
+        store = mapping.memcache_store
+        if store is None:
+            raise RuntimeError("HiSparse mapped Host restore requires a MemCache BM pool mapping")
 
         # Followers import a device mapping. Their CPU tensors only describe the owner's offsets.
         device = mapping.device
@@ -360,9 +362,16 @@ class AscendHiSparseBackend(HiSparseBackend):
         lengths = sizes.to(device=device, dtype=torch.int32, non_blocking=True)
         num_descriptors = src.numel()
         count = torch.full((1,), num_descriptors, dtype=torch.int32, device=device)
-        result = offload.sparse_copy(mapped_src, device_dst, lengths, count, device)
+        stream = int(torch.npu.current_stream(device).npu_stream)
+        result = store.sparse_copy(
+            mapped_src.data_ptr(),
+            device_dst.data_ptr(),
+            lengths.data_ptr(),
+            count.data_ptr(),
+            stream,
+        )
         if result not in (None, 0):
-            raise RuntimeError(f"MemFabric HiSparse page restore failed: {result}")
+            raise RuntimeError(f"MemCache HiSparse page restore failed: {result}")
 
 
 class AscendSharedHostHiSparseBackend(AscendHiSparseBackend):

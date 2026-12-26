@@ -35,8 +35,6 @@ _ACL_HAC_AIV = 3
 _LEGACY_MEMFABRIC_POOL = Lock()
 
 
-# shortcut: TransferEngine has process-lifetime MRs; retain shared owners until worker exit.
-_shared_owners: list[torch.Tensor] = []
 # TransferEngine keeps process-wide memory registrations even after cache unpin.
 _pd_urma_owners: list[tuple[torch.Tensor, ExitStack]] = []
 
@@ -64,101 +62,36 @@ def validate_hisparse_pd_order(vllm_config) -> None:
 
 
 class MemFabricSharedHostRegion:
-    """One Offload SHARED contribution, exposed through Core's region contract."""
+    """Bring up the process-wide MemCache BM pool for the HiSparse P/D shared pool."""
 
     def __init__(self, tensor_sizes: list[int], *, group=None) -> None:
-        from memfabric_hybrid import offload
-        from vllm.utils.network_utils import get_open_port
-        from vllm.v1.hisparse.runtime import check_hisparse_host_memory
-
         self._size = sum(tensor_sizes)
         if self._size <= 0 or any(size <= 0 for size in tensor_sizes):
             raise ValueError("Shared HiSparse Host tensors must be nonempty")
-        rank = group.rank_in_group if group is not None else 0
-        leader = rank == 0
-        pool_size = triton.cdiv(self._size, 1024**3) * 1024**3
-        port = error = None
-        if leader:
-            try:
-                # Offload commits the physical pool in initialize(), before empty().
-                check_hisparse_host_memory(pool_size)
-                port = get_open_port()
-            except Exception as exc:
-                error = str(exc)
-        if group is not None:
-            port, error = group.broadcast_object((port, error), src=0)
-        if error is not None:
-            raise RuntimeError(f"MemFabric shared Host allocation failed: {error}")
-        config = offload.OffloadConfig()
-        config.device_id = torch.npu.current_device()
-        config.reserve_size = pool_size
-        config.alloc_size = pool_size if leader else 0
-        config.world_size = group.world_size if group is not None else 1
-        config.rank_id = rank
-        config.scene = offload.Scene.SHARED
-        config.flags = offload.OFFLOAD_FLAG_HOST_SHM
-        config.store_url = f"tcp://127.0.0.1:{port}"
-        # The SDK owns both the shared storage and its per-device mappings.
+        device_id = torch.npu.current_device()
+        store = error = None
         try:
-            status = offload.initialize(config)
-            init_error = f"status {status}" if status != 0 else None
-        except Exception as exc:
-            init_error = str(exc)
-        if group is not None:
-            failures = torch.tensor([init_error is not None], dtype=torch.int32)
-            group.cpu_all_reduce_(failures)
-            failed = bool(failures.item())
-        else:
-            failed = init_error is not None
-        if failed:
-            detail = f": {init_error}" if init_error is not None else " on another TP rank"
-            raise RuntimeError(f"MemFabric shared HiSparse Host pool initialization failed{detail}")
-        if group is not None:
-            group.barrier()
-        self._bind_host_pool(offload, pool_size, group, leader=leader)
+            from memcache_hybrid import DistributedObjectStore
 
-    def _bind_host_pool(self, offload, pool_size: int, group, *, leader: bool) -> None:
-        result: tuple[int | None, int | None, int, str | None] | None = None
-        owner = None
-        if leader:
-            try:
-                owner = offload.empty([pool_size], dtype=torch.int8, pin_memory=True)
-                if owner.numel() != pool_size or not owner.is_contiguous():
-                    raise RuntimeError("MemFabric returned an invalid shared Host allocation")
-                device_ptr = offload.get_dva(owner.data_ptr())
-                if not device_ptr:
-                    raise RuntimeError("MemFabric did not expose a device address for HiSparse Host Source")
-                mapping = MappedHostTensor(owner, memfabric_device_ptr=device_ptr)
-                result = (owner.data_ptr(), mapping.device_ptr, pool_size, None)
-            except Exception as exc:
-                result = (None, None, pool_size, str(exc))
+            store = DistributedObjectStore()
+            status = store.init(device_id, init_bm=True)
+            if status != 0:
+                error = f"status {status}"
+        except Exception as exc:
+            error = str(exc)
         if group is not None:
-            result = group.broadcast_object(result, src=0)
-        assert result is not None
-        address, device_ptr, registered_size, error = result
+            failures = torch.tensor([error is not None], dtype=torch.int32)
+            group.cpu_all_reduce_(failures)
+            if not bool(failures.item()):
+                error = None
+            elif error is None:
+                error = "on another TP rank"
         if error is not None:
-            raise RuntimeError(f"MemFabric shared Host allocation failed: {error}")
-        if not address or address % mmap.PAGESIZE:
-            raise RuntimeError("MemFabric shared Host address is null or not page aligned")
-        if registered_size != pool_size or not device_ptr:
-            raise RuntimeError("MemFabric shared Host mapping differs from the initialized pool")
-        if not leader:
-            # Metadata-only view: SDK import supplies device access, not a follower CPU mapping.
-            buffer = (ctypes.c_ubyte * pool_size).from_address(address)
-            owner = torch.frombuffer(buffer, dtype=torch.int8)
-            # Legacy VMM imports expose the common VA; mapped Host pools need a local DVA lookup.
-            local_device_ptr = device_ptr if device_ptr == address else offload.get_dva(address)
-            if not local_device_ptr:
-                raise RuntimeError("MemFabric did not expose a device address for HiSparse Host Source")
-            mapping = MappedHostTensor(owner, memfabric_device_ptr=local_device_ptr)
-        if owner is None:
-            raise RuntimeError("MemFabric shared HiSparse Host allocation is missing")
-        self.base_tensor = owner
-        self.base_tensor._hisparse_registration = mapping
-        _shared_owners.append(owner)
+            raise RuntimeError(f"MemCache shared HiSparse Host pool initialization failed: {error}")
+        self.store = store
 
     def cleanup(self) -> None:
-        # TransferEngine MRs retain the backing until process exit.
+        # The unified BM pool and its mappings are owned by the process-level MemCache store.
         pass
 
 
@@ -177,7 +110,13 @@ class MappedHostTensor:
     and been destroyed. No destructor unmaps memory behind asynchronous work.
     """
 
-    def __init__(self, tensor: torch.Tensor, *, memfabric_device_ptr: int | None = None) -> None:
+    def __init__(
+        self,
+        tensor: torch.Tensor,
+        *,
+        memfabric_device_ptr: int | None = None,
+        memcache_store: Any | None = None,
+    ) -> None:
         if tensor.device.type != "cpu" or not tensor.is_contiguous():
             raise ValueError("HiSparse host mapping requires a contiguous CPU tensor")
         self.tensor = tensor
@@ -192,10 +131,10 @@ class MappedHostTensor:
         self._urma_pool: UrmaPool | None = None
         self._memfabric_cleanup: ExitStack | None = None
         self._lib: ctypes.CDLL | None = None
+        self.memcache_store = memcache_store
         if memfabric_device_ptr is not None:
-            # MemFabric provides AIV host-memory mapping on older HDK releases such as 25.5.1.
-            # Reuse the device address from the MemFabric arena's existing mapping.
-            # The arena releases the mapping during cleanup.
+            # The owning arena or unified BM pool provides the device mapping and
+            # retains the storage until process teardown.
             self.device_ptr = memfabric_device_ptr
             return
         # Native ACL AIV host-memory mapping requires HDK 26.1 or later.
@@ -451,7 +390,6 @@ class AscendHiSparseOffloadManager:
         group = get_tp_group() if shared else None
         self.is_host_writer = group is None or group.rank_in_group == 0
         registration = None
-        fell_back = False
         if singleton_urma:
             # TransferEngine retains its first MR until process exit. Never replace a live owner.
             if _pd_urma_owners:
@@ -463,32 +401,23 @@ class AscendHiSparseOffloadManager:
             except (ImportError, OSError, RuntimeError, MemoryError, ValueError, AttributeError, TypeError) as exc:
                 if not allow_urma_fallback or _pd_urma_owners:
                     raise
-                fell_back = True
                 logger.warning(
-                    "HiSparse PD SHARED+AICPU pool unavailable (%s: %s); falling back to SHARED+MTE.",
+                    "HiSparse PD SHARED+AICPU pool unavailable (%s: %s); using MemCache shared Host pool.",
                     type(exc).__name__,
                     exc,
                 )
-        if registration is not None:
-            self.shared_region = None  # Core TP sharing is disabled for independent DP requests.
-            assert registration._memfabric_cleanup is not None
-            _pd_urma_owners.append((registration.tensor, registration._memfabric_cleanup))
-            registration._memfabric_cleanup = None
-            logger.info(
-                "HiSparse PD SHARED+AICPU pool ready (mode=%s): world_size=1 rank_id=0 payload=%d",
-                "auto" if allow_urma_fallback else "explicit",
-                size,
-            )
-        else:
-            region = MemFabricSharedHostRegion([size], group=group)
-            self.shared_region = region if group is not None else None
-            registration = region.base_tensor._hisparse_registration
-            logger.info(
-                "HiSparse PD SHARED+MTE pool ready (mode=%s): shared=%s payload=%d",
-                "auto_fallback" if fell_back else "mte",
-                shared,
-                size,
-            )
+        if registration is None:
+            MemFabricSharedHostRegion([size], group=group)
+            raise RuntimeError("HiSparse shared Host Source allocation from the MemCache pool is not implemented yet")
+        self.shared_region = None  # Core TP sharing is disabled for independent DP requests.
+        assert registration._memfabric_cleanup is not None
+        _pd_urma_owners.append((registration.tensor, registration._memfabric_cleanup))
+        registration._memfabric_cleanup = None
+        logger.info(
+            "HiSparse PD SHARED+AICPU pool ready (mode=%s): world_size=1 rank_id=0 payload=%d",
+            "auto" if allow_urma_fallback else "explicit",
+            size,
+        )
         self.source = registration.tensor[:size]
         self.source._hisparse_registration = registration
         registration.offload_manager = self

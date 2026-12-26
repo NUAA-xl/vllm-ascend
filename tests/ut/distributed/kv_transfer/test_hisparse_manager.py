@@ -84,30 +84,25 @@ def test_registered_connector_factory_does_not_replace_core_methods(monkeypatch)
 
 
 @pytest.mark.parametrize("tp_size,rank", [(1, 0), (2, 0), (2, 1)])
-def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
+def test_manager_brings_up_shared_pool_without_host_region(monkeypatch, tp_size, rank):
     import vllm.distributed as distributed
 
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
 
-    backing = torch.full((256,), -1, dtype=torch.int8)
-    registration = NS(tensor=backing, nbytes=256)
-    backing._hisparse_registration = registration
-    region = NS(base_tensor=backing)
     tp_group = NS(rank_in_group=rank, world_size=tp_size)
     expected_group = tp_group if tp_size > 1 else None
+    calls = []
 
     def allocate(sizes, *, group):
         assert sizes == [64] and group is expected_group
-        return region
+        calls.append(group)
+        return NS()
 
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", allocate)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
-    manager = AscendHiSparseOffloadManager(64, shared=tp_size > 1)
-    assert manager.shared_region is (region if tp_size > 1 else None)
-    assert manager.is_host_writer is (rank == 0)
-    assert manager.source.data_ptr() == backing.data_ptr() and manager.source.numel() == 64
-    assert manager.source._hisparse_registration is registration
-    assert registration.offload_manager is manager
+    with pytest.raises(RuntimeError, match="not implemented yet"):
+        AscendHiSparseOffloadManager(64, shared=tp_size > 1)
+    assert calls == [expected_group]
 
 
 @pytest.mark.usefixtures("core_hisparse_backend")
@@ -151,7 +146,6 @@ def test_core_pool_plan_selects_memfabric_allocator(
 
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
     from vllm_ascend.hisparse import urma_group
-    from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
     use_private_memfabric = connector == "ascendstore_memfabric"
@@ -208,14 +202,13 @@ def test_core_pool_plan_selects_memfabric_allocator(
 
     backing = torch.full((256,), -1, dtype=torch.int8)
     backing._hisparse_registration = NS(tensor=backing, nbytes=256)
-    region = NS(base_tensor=backing)
     tp_group = NS(rank_in_group=0)
 
     def allocate_shared(sizes, *, group):
         assert shared or connector in ("pd_memfabric", "pd_memfabric_false", "pd_auto_zero_groups", "pd_auto_fallback")
         assert sizes == [64]
         assert group is (tp_group if shared else None)
-        return region
+        return NS()
 
     def allocate_private(shape, dtype, *, memfabric):
         assert not shared and connector not in (
@@ -263,34 +256,22 @@ def test_core_pool_plan_selects_memfabric_allocator(
         mte.assert_not_called()
         assert not owners and pool.backing is None and pool.registered is None
         return
+    if connector in ("pd_memfabric", "pd_memfabric_false", "pd_auto_zero_groups", "pd_auto_fallback"):
+        with pytest.raises(RuntimeError, match="not implemented yet"):
+            pool.allocate(64)
+        if connector == "pd_auto_zero_groups":
+            assert alloc_mock is not None
+            alloc_mock.assert_not_called()
+        elif connector == "pd_auto_fallback":
+            assert alloc_mock is not None
+            alloc_mock.assert_called_once_with(64)
+        mte.assert_called_once()
+        assert not owners and pool.backing is None and pool.registered is None
+        return
     source = pool.allocate(64)
-    if connector == "pd_auto_zero_groups":
-        assert alloc_mock is not None
-        alloc_mock.assert_not_called()
-        mte.assert_called_once()
-        assert not owners
-    elif connector == "pd_auto_fallback":
-        assert alloc_mock is not None
-        alloc_mock.assert_called_once_with(64)
-        mte.assert_called_once()
-        assert not owners
-    if shared or connector in (
-        "pd_memfabric",
-        "pd_memfabric_false",
-        "pd_shared_urma",
-        "pd_auto_urma",
-        "pd_auto_zero_groups",
-        "pd_auto_fallback",
-    ):
-        manager = AscendHiSparseOffloadManager.from_host_pool(pool)
-        assert manager.shared_region is pool.shared_region is (region if shared else None)
-        if connector in ("pd_shared_urma", "pd_auto_urma"):
-            assert owners and manager.is_host_writer
-            assert pool.registered._hisparse_registration._memfabric_cleanup is None
-            mte.assert_not_called()
-    else:
-        assert pool.shared_region is None
-        assert not hasattr(pool.registered._hisparse_registration, "offload_manager")
+    if connector in ("pd_shared_urma", "pd_auto_urma") and not shared:
+        assert owners and pool.registered._hisparse_registration._memfabric_cleanup is None
+    assert pool.shared_region is None
     assert cache_config.hisparse_shared_host_pool is shared
     assert pool.allocate(64) is source
     assert pool.registered.data_ptr() == backing.data_ptr()
