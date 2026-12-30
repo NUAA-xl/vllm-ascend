@@ -1,0 +1,3 @@
+# Keep the SDK diff and Linux launcher usable on Windows checkouts.
+*.patch text eol=lf
+*.sh text eol=lf
