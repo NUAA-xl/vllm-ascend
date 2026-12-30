@@ -465,6 +465,15 @@ def install() -> None:
 
     @wraps(original)
     def allocate(pool, size):
+        transfer = pool.vllm_config.kv_transfer_config
+        if transfer is not None and transfer.has_connector("PD4AConnector"):
+            from vllm_ascend.distributed.kv_transfer.pd_pool.pd4a_binding import PD4ABinding
+
+            if pool.registered is not None or pool.backing is not None:
+                raise RuntimeError("PD4A cannot replace a live tensor pool")
+            if pool.binding is None:
+                pool.binding = PD4ABinding(pool.kv_cache_config, size)
+            return pool.binding
         shared = pool.kv_cache_config.hisparse_shared_host_pool
         if pool.backing is not None or not isinstance(get_hisparse_backend(), AscendHiSparseBackend):
             return original(pool, size)

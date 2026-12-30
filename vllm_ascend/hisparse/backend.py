@@ -223,7 +223,19 @@ class AscendHiSparseBackend(HiSparseBackend):
         registration.close()
         del tensor._hisparse_registration
 
-    def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
+    def bind_host_addresses(self, runtime, layer_name, binding, kv_caches):
+        from vllm_ascend.distributed.kv_transfer.pd_pool.pd4a_binding import PD4ABinding
+
+        if not isinstance(binding, PD4ABinding):
+            raise ValueError("Unsupported external HiSparse binding")
+        ops = self.create_cache_ops(runtime, binding=binding)
+        ops.logical_host_rows = binding.capacity * binding.block_size
+        return ops
+
+    def transfer_host_rows(self, binding, src, dst, sizes, *, to_host):
+        binding.transfer(src, dst, sizes, to_host=to_host)
+
+    def create_cache_ops(self, runtime: HiSparseRuntime, *, binding=None) -> Any:
         from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
 
         group = runtime.index_group
@@ -235,7 +247,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             if not isinstance(leader_ops, HiSparseNPUOps):
                 raise RuntimeError("Bind the HiSparse leader before follower caches.")
             workspace = leader_ops.workspace
-        mapping = runtime.registered_host_pool._hisparse_registration
+        mapping = binding if binding is not None else runtime.registered_host_pool._hisparse_registration
         attention_capacity = 0
         attention_block_stride = None
         attention_lengths = None
@@ -282,7 +294,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
         )
-        if is_c8:
+        if is_c8 and binding is None:
             _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops

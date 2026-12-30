@@ -887,8 +887,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
             prefill_args = (query, query_rope, selected, metadata, actual_seq_lengths_query, actual_seq_lengths_key)
             prefill_output = self._try_c8_resident_prefill(*prefill_args)
             if prefill_output is None:
-                host = cache.runtime.host_cache
-                host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
+                host = None
+                if cache.runtime.residency_host_cache is not None:
+                    host = cache.runtime.host_cache
+                    host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
                 staged, staged_table, req_ids = self.index_group.stage_prefill_rows(
                     self.index_group_index, host, metadata
                 )

@@ -1,0 +1,63 @@
+--- a/src/memcache/csrc/under_api/mf_smem/smem_bm_api.h
++++ b/src/memcache/csrc/under_api/mf_smem/smem_bm_api.h
+@@ -32,7 +32,7 @@
+ using smemBmConfigInitFunc = int32_t (*)(smem_bm_config_t *);
+ using smemBmInitFunc = int32_t (*)(const char *, uint32_t, uint16_t, const smem_bm_config_t *);
+ using smemBmUnInitFunc = void (*)(uint32_t);
+-using smemBmGetRankIdFunc = uint32_t (*)();
++using smemBmGetRankIdFunc = uint32_t (*)(smem_bm_t);
+ using smemBmCreate2Func = smem_bm_t (*)(uint32_t, const smem_bm_create_option_t *);
+ using smemBmDestroyFunc = void (*)(smem_bm_t);
+ using smemBmJoinFunc = int32_t (*)(smem_bm_t, uint32_t);
+@@ -104,9 +104,9 @@
+         gSmemBmUnInit(flags);
+     }
+
+-    static uint32_t SmemBmGetRankId(void)
++    static uint32_t SmemBmGetRankId(smem_bm_t handle)
+     {
+-        return gSmemBmGetRankId();
++        return gSmemBmGetRankId(handle);
+     }
+
+     static smem_bm_t SmemBmCreate2(uint32_t id, const smem_bm_create_option_t *option)
+--- a/src/memcache/csrc/under_api/mf_smem/smem_bm_api.cpp
++++ b/src/memcache/csrc/under_api/mf_smem/smem_bm_api.cpp
+@@ -64,7 +64,7 @@
+     DL_LOAD_SYM(gSmemBmConfigInit, smemBmConfigInitFunc, gSmemHandle, "smem_bm_config_init");
+     DL_LOAD_SYM(gSmemBmInit, smemBmInitFunc, gSmemHandle, "smem_bm_init");
+     DL_LOAD_SYM(gSmemBmUnInit, smemBmUnInitFunc, gSmemHandle, "smem_bm_uninit");
+-    DL_LOAD_SYM(gSmemBmGetRankId, smemBmGetRankIdFunc, gSmemHandle, "smem_bm_get_rank_id");
++    DL_LOAD_SYM(gSmemBmGetRankId, smemBmGetRankIdFunc, gSmemHandle, "smem_bm_get_rank_id_by_handle");
+     DL_LOAD_SYM(gSmemBmCreate2, smemBmCreate2Func, gSmemHandle, "smem_bm_create2");
+     DL_LOAD_SYM(gSmemBmDestroy, smemBmDestroyFunc, gSmemHandle, "smem_bm_destroy");
+     DL_LOAD_SYM(gSmemBmJoin, smemBmJoinFunc, gSmemHandle, "smem_bm_join");
+--- a/src/memcache/csrc/local_service/mmc_bm_proxy.cpp
++++ b/src/memcache/csrc/local_service/mmc_bm_proxy.cpp
+@@ -66,8 +66,6 @@
+         return initRet;
+     }
+
+-    bmRankId_ = MFSmemApi::SmemBmGetRankId();
+-
+     auto ret = InternalCreateBm(createConfig);
+     if (ret != MMC_OK) {
+         MMC_LOG_ERROR("Internal create bm failed");
+@@ -82,6 +80,17 @@
+         MFSmemApi::SmemBmUninit(0);
+         MFSmemApi::SmemUninit();
+         return MMC_ERROR;
++    }
++
++    // Automatic ranks in the PD BM branch are assigned to the created entry.
++    bmRankId_ = MFSmemApi::SmemBmGetRankId(handle_);
++    if (bmRankId_ == UINT32_MAX || bmRankId_ >= initConfig.worldSize) {
++        MMC_LOG_ERROR("Invalid BM handle rank " << bmRankId_);
++        MFSmemApi::SmemBmDestroy(handle_);
++        handle_ = nullptr;
++        MFSmemApi::SmemBmUninit(0);
++        MFSmemApi::SmemUninit();
++        return MMC_ERROR;
+     }
+
+     gvas_[MEDIA_HBM] = MFSmemApi::SmemBmPtrByMemType(handle_, SMEM_MEM_TYPE_DEVICE, bmRankId_);

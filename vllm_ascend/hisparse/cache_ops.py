@@ -73,12 +73,14 @@ class ResolverWorkspace:
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
 
 
-def _cache_layout(host_cache: torch.Tensor, hot_cache: torch.Tensor) -> tuple[int, int, int, int]:
-    if host_cache.ndim != 2 or not host_cache.is_contiguous() or host_cache.device.type != "cpu":
+def _cache_layout(host_cache: torch.Tensor | None, hot_cache: torch.Tensor) -> tuple[int, int, int, int]:
+    if host_cache is not None and (
+        host_cache.ndim != 2 or not host_cache.is_contiguous() or host_cache.device.type != "cpu"
+    ):
         raise ValueError("HiSparse host cache must be a contiguous CPU [rows, width] view")
     _check_packed_cache(hot_cache)
     row_bytes = hot_cache.size(2) * hot_cache.element_size()
-    if host_cache.size(1) * host_cache.element_size() != row_bytes:
+    if host_cache is not None and host_cache.size(1) * host_cache.element_size() != row_bytes:
         raise ValueError("HiSparse cache rows must be dense and have matching byte widths")
     return (
         row_bytes,
@@ -213,7 +215,8 @@ class HiSparseNPUOps:
             raise ValueError("HiSparse top-k must be positive")
         if workspace.first_refs.device != device:
             raise ValueError("HiSparse resolver workspace must be on the cache device")
-        if host_cache.size(0) >= 2**31:
+        host_rows = host_cache.size(0) if host_cache is not None else self.logical_host_rows
+        if host_rows >= 2**31:
             raise ValueError("HiSparse host row IDs must fit int32")
         for name, tensor in (
             ("hot_indices", hot_indices),
@@ -301,7 +304,7 @@ class HiSparseNPUOps:
             arguments["swap_counts"],
             None,
             arguments["stats"],
-            arguments["host_cache"].shape[0],
+            arguments["host_rows"],
             arguments["hot_cache"].shape[1],
             arguments["source_block_size"],
             arguments["resident_block_size"],
@@ -347,6 +350,12 @@ class HiSparseNPUOps:
         self, host_cache, hot_cache, source, destination, counts, mask, state, attention, attention_block
     ) -> None:
         row_bytes, block_size, hot_rows, hot_stride = _cache_layout(host_cache, hot_cache)
+        if host_cache is None:
+            # During engine warmup the connector is disabled and every active
+            # token is device-resident. Never synthesize data for a real Miss.
+            if counts is not None and attention is None and not counts.any().item():
+                return
+            raise RuntimeError("PD4A Host gather requested before address binding")
         device = hot_cache.device
         if self.host_mapping.device != device:
             raise ValueError("HiSparse host registration must belong to the cache device")
